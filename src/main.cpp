@@ -9,8 +9,8 @@
 #include <cstdint>
 
 WUPS_PLUGIN_NAME("WWHD Auto Zombie Hover");
-WUPS_PLUGIN_DESCRIPTION("Automates the A+B start and B-only hover inputs.");
-WUPS_PLUGIN_VERSION("0.2.0");
+WUPS_PLUGIN_DESCRIPTION("Repeats A+B while L is held.");
+WUPS_PLUGIN_VERSION("0.3.0");
 WUPS_PLUGIN_AUTHOR("Crow-Genius");
 WUPS_USE_STORAGE("wwhd_auto_zombie_hover");
 
@@ -23,20 +23,13 @@ constexpr int32_t kMaxDelayMs = 1000;
 
 bool gEnabled __attribute__((section(".data"))) = false;
 int32_t gDelayMs __attribute__((section(".data"))) = kDefaultDelayMs;
-
-enum class HoverPhase : uint8_t {
-    Idle,
-    StartAB,
-    HoverB
-};
-
-HoverPhase gPhase = HoverPhase::Idle;
+bool gLWasHeld = false;
 bool gPulseDown = false;
 uint32_t gLastInjectedMask = 0;
 OSTime gLastPulseTime = 0;
 
 void resetAutomation() {
-    gPhase = HoverPhase::Idle;
+    gLWasHeld = false;
     gPulseDown = false;
     gLastInjectedMask = 0;
     gLastPulseTime = 0;
@@ -63,7 +56,7 @@ WUPSConfigAPICallbackStatus configOpened(WUPSConfigCategoryHandle handle) {
         root.add(WUPSConfigItemBoolean::Create(
             kEnabledKey, "Enable Auto Zombie Hover", false, gEnabled, &enabledChanged));
         root.add(WUPSConfigItemIntegerRange::Create(
-            kDelayKey, "A+B / B mash delay (ms)", kDefaultDelayMs, gDelayMs,
+            kDelayKey, "A+B mash delay (ms)", kDefaultDelayMs, gDelayMs,
             kMinDelayMs, kMaxDelayMs, &delayChanged));
     } catch (...) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
@@ -89,38 +82,33 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
         return result;
     }
 
-    // The player starts the helper by holding L. Releasing L switches
-    // automatically from the A+B startup phase to repeated B-only presses.
     const uint32_t physicalHold = buffer[0].hold;
     const bool lHeld = (physicalHold & VPAD_BUTTON_L) != 0;
 
-    if (gPhase == HoverPhase::Idle && lHeld) {
-        gPhase = HoverPhase::StartAB;
-        gLastPulseTime = 0;
-        gPulseDown = false;
-        gLastInjectedMask = 0;
-    } else if (gPhase == HoverPhase::StartAB && !lHeld) {
-        gPhase = HoverPhase::HoverB;
-        gLastPulseTime = 0;
-        gPulseDown = false;
-        gLastInjectedMask = 0;
-    }
-
-    if (gPhase == HoverPhase::Idle) {
+    // L is the momentary activation key: A+B repeats only while held.
+    // Releasing L stops immediately and clears any synthetic held state.
+    if (!lHeld) {
+        if (gPulseDown) {
+            buffer[0].release |= gLastInjectedMask & ~physicalHold;
+        }
+        resetAutomation();
         return result;
     }
 
-    const uint32_t injectedMask =
-        (gPhase == HoverPhase::StartAB)
-            ? (VPAD_BUTTON_A | VPAD_BUTTON_B)
-            : VPAD_BUTTON_B;
+    if (!gLWasHeld) {
+        gLWasHeld = true;
+        gLastPulseTime = 0;
+        gPulseDown = false;
+        gLastInjectedMask = 0;
+    }
 
+    constexpr uint32_t injectedMask = VPAD_BUTTON_A | VPAD_BUTTON_B;
     const OSTime now = OSGetTime();
     const OSTime interval = OSMillisecondsToTicks(
         static_cast<uint32_t>(gDelayMs));
 
-    // Keep each synthetic press to one VPAD sample, then release it.
-    // This creates distinct press edges rather than a permanently held button.
+    // Generate a one-sample press followed by a release, with the configured
+    // delay between press starts so the game receives separate button edges.
     const bool wasPulseDown = gPulseDown;
     if (gPulseDown) {
         gPulseDown = false;
@@ -135,8 +123,7 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
         buffer[0].trigger |= newlyPressed;
         gLastInjectedMask = injectedMask;
     } else if (wasPulseDown) {
-        const uint32_t released = gLastInjectedMask & ~physicalHold;
-        buffer[0].release |= released;
+        buffer[0].release |= gLastInjectedMask & ~physicalHold;
         gLastInjectedMask = 0;
     }
 
