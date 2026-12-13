@@ -1,0 +1,22 @@
+name: Build WWHD Auto Zombie Hover
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugin
+        run: |
+          docker build -t wwhd-auto-zombie-hover .
+          docker run --rm -v "$GITHUB_WORKSPACE:/project" wwhd-auto-zombie-hover make
+      - name: Upload WPS
+        uses: actions/upload-artifact@v4
+        with:
+          name: WWHD-Auto-Zombie-Hover
+          path: WWHD_Auto_Zombie_Hover.wps
+          if-no-files-found: error
