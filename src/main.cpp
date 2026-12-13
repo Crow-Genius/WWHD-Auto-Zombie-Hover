@@ -7,6 +7,7 @@
 #include <vpad/input.h>
 #include <padscore/kpad.h>
 #include <coreinit/time.h>
+#include <notifications/notifications.h>
 #include <cstdint>
 
 WUPS_PLUGIN_NAME("WWHD Auto Zombie Hover");
@@ -23,6 +24,42 @@ constexpr int32_t kMinDelayMs = 10;
 constexpr int32_t kMaxDelayMs = 1000;
 
 bool gEnabled __attribute__((section(".data"))) = false;
+bool gNotificationLibraryReady = false;
+bool gWatermarkVisible = false;
+NotificationModuleHandle gWatermarkHandle = 0;
+
+constexpr char kWatermarkText[] = "AUTO ZOMBIE HOVER ACTIVE";
+constexpr NMColor kWatermarkTextColor = {255, 0, 0, 255};
+constexpr NMColor kWatermarkBackgroundColor = {0, 0, 0, 0};
+
+void showWatermark() {
+    if (!gEnabled || !gNotificationLibraryReady || gWatermarkVisible) {
+        return;
+    }
+
+    const NotificationModuleStatus status =
+        NotificationModule_AddDynamicNotificationEx(
+            kWatermarkText, &gWatermarkHandle,
+            kWatermarkTextColor, kWatermarkBackgroundColor,
+            nullptr, nullptr, false);
+
+    if (status == NOTIFICATION_MODULE_RESULT_SUCCESS) {
+        gWatermarkVisible = true;
+    } else {
+        gWatermarkHandle = 0;
+    }
+}
+
+void hideWatermark() {
+    if (!gNotificationLibraryReady) {
+        return;
+    }
+    if (gWatermarkVisible) {
+        NotificationModule_FinishDynamicNotification(gWatermarkHandle, 0.0f);
+        gWatermarkVisible = false;
+        gWatermarkHandle = 0;
+    }
+}
 int32_t gDelayMs __attribute__((section(".data"))) = kDefaultDelayMs;
 bool gLWasHeld = false;
 bool gPulseDown = false;
@@ -53,7 +90,10 @@ void resetAutomation() {
 
 void enabledChanged(ConfigItemBoolean*, bool value) {
     gEnabled = value;
-    if (!gEnabled) {
+    if (gEnabled) {
+        showWatermark();
+    } else {
+        hideWatermark();
         resetAutomation();
     }
     WUPSStorageAPI::Store(kEnabledKey, gEnabled);
@@ -225,4 +265,10 @@ INITIALIZE_PLUGIN() {
     WUPSConfigAPIOptionsV1 options = {};
     options.name = "WWHD Auto Zombie Hover";
     WUPSConfigAPI_Init(options, configOpened, configClosed);
+
+    gNotificationLibraryReady =
+        NotificationModule_InitLibrary() == NOTIFICATION_MODULE_RESULT_SUCCESS;
+    if (gEnabled) {
+        showWatermark();
+    }
 }
