@@ -6,6 +6,7 @@
 #include <wups/storage.h>
 #include <vpad/input.h>
 #include <padscore/kpad.h>
+#include <padscore/wpad.h>
 #include <coreinit/time.h>
 #include <notifications/notifications.h>
 #include <cstdint>
@@ -26,6 +27,7 @@ constexpr int32_t kMaxDelayMs = 1000;
 bool gEnabled __attribute__((section(".data"))) = false;
 bool gNotificationLibraryReady = false;
 bool gWatermarkVisible = false;
+OSTime gNextWatermarkCheck = 0;
 NotificationModuleHandle gWatermarkHandle = 0;
 
 constexpr char kWatermarkText[] = "AUTO ZOMBIE HOVER ACTIVE";
@@ -34,6 +36,11 @@ constexpr NMColor kWatermarkBackgroundColor = {0, 0, 0, 0};
 
 void showWatermark() {
     if (!gEnabled || !gNotificationLibraryReady || gWatermarkVisible) {
+        return;
+    }
+
+    bool overlayReady = false;
+    if (NotificationModule_IsOverlayReady(&overlayReady) != NOTIFICATION_MODULE_RESULT_SUCCESS || !overlayReady) {
         return;
     }
 
@@ -48,6 +55,18 @@ void showWatermark() {
     } else {
         gWatermarkHandle = 0;
     }
+}
+
+void maintainWatermark() {
+    if (!gEnabled || !gNotificationLibraryReady || gWatermarkVisible) {
+        return;
+    }
+    const OSTime now = OSGetTime();
+    if (gNextWatermarkCheck != 0 && now < gNextWatermarkCheck) {
+        return;
+    }
+    gNextWatermarkCheck = now + OSMillisecondsToTicks(500);
+    showWatermark();
 }
 
 void hideWatermark() {
@@ -133,6 +152,7 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
         return result;
     }
 
+    maintainWatermark();
     if (!gEnabled) {
         resetAutomation();
         return result;
@@ -188,71 +208,87 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
 
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
 
+void processProControllerInput(KPADChan chan, KPADStatus *data, uint32_t count) {
+    if (data == nullptr || count == 0 || static_cast<uint32_t>(chan) >= 4) {
+        return;
+    }
+
+    maintainWatermark();
+    ProAutomationState &state = gProState[static_cast<uint32_t>(chan)];
+
+    for (uint32_t i = 0; i < count; ++i) {
+        KPADStatus &status = data[i];
+        if (status.extensionType != WPAD_EXT_PRO_CONTROLLER) {
+            resetProAutomation(state);
+            continue;
+        }
+
+        if (!gEnabled) {
+            resetProAutomation(state);
+            continue;
+        }
+
+        const uint32_t physicalHold = status.pro.hold;
+        const bool lHeld = (physicalHold & WPAD_PRO_TRIGGER_L) != 0;
+        if (!lHeld) {
+            if (state.pulseDown) {
+                status.pro.release |= state.lastInjectedMask & ~physicalHold;
+            }
+            resetProAutomation(state);
+            continue;
+        }
+
+        if (!state.lWasHeld) {
+            state.lWasHeld = true;
+            state.lastPulseTime = 0;
+            state.pulseDown = false;
+            state.lastInjectedMask = 0;
+        }
+
+        constexpr uint32_t injectedMask = WPAD_PRO_BUTTON_A | WPAD_PRO_BUTTON_B;
+        const OSTime now = OSGetTime();
+        const OSTime interval = OSMillisecondsToTicks(static_cast<uint32_t>(gDelayMs));
+        const bool wasPulseDown = state.pulseDown;
+
+        if (state.pulseDown) {
+            state.pulseDown = false;
+        } else if (state.lastPulseTime == 0 || (now - state.lastPulseTime) >= interval) {
+            state.pulseDown = true;
+            state.lastPulseTime = now;
+        }
+
+        if (state.pulseDown) {
+            const uint32_t newlyPressed = injectedMask & ~physicalHold;
+            status.pro.hold |= injectedMask;
+            status.pro.trigger |= newlyPressed;
+            state.lastInjectedMask = injectedMask;
+        } else if (wasPulseDown) {
+            status.pro.release |= state.lastInjectedMask & ~physicalHold;
+            state.lastInjectedMask = 0;
+        }
+    }
+}
+
 DECL_FUNCTION(uint32_t, KPADRead, KPADChan chan, KPADStatus *data,
               uint32_t count) {
     const uint32_t result = real_KPADRead(chan, data, count);
-
-    // The Pro Controller is exposed through KPAD's extension data, not VPAD.
-    // WWHD's primary controller is channel 0.
-    if (chan != 0 || result == 0 || data == nullptr || count == 0) {
-        return result;
+    if (result > 0) {
+        processProControllerInput(chan, data, result);
     }
+    return result;
+}
 
-    KPADStatus &status = data[0];
-    if (status.extensionType != WPAD_EXT_PRO_CONTROLLER) {
-        resetProAutomation(gProState[0]);
-        return result;
+DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data,
+              uint32_t count, KPADError *error) {
+    const int32_t result = real_KPADReadEx(chan, data, count, error);
+    if (result > 0) {
+        processProControllerInput(chan, data, static_cast<uint32_t>(result));
     }
-
-    ProAutomationState &state = gProState[0];
-    if (!gEnabled) {
-        resetProAutomation(state);
-        return result;
-    }
-
-    const uint32_t physicalHold = status.pro.hold;
-    const bool lHeld = (physicalHold & WPAD_PRO_BUTTON_L) != 0;
-    if (!lHeld) {
-        if (state.pulseDown) {
-            status.pro.release |= state.lastInjectedMask & ~physicalHold;
-        }
-        resetProAutomation(state);
-        return result;
-    }
-
-    if (!state.lWasHeld) {
-        state.lWasHeld = true;
-        state.lastPulseTime = 0;
-        state.pulseDown = false;
-        state.lastInjectedMask = 0;
-    }
-
-    constexpr uint32_t injectedMask = WPAD_PRO_BUTTON_A | WPAD_PRO_BUTTON_B;
-    const OSTime now = OSGetTime();
-    const OSTime interval = OSMillisecondsToTicks(static_cast<uint32_t>(gDelayMs));
-    const bool wasPulseDown = state.pulseDown;
-
-    if (state.pulseDown) {
-        state.pulseDown = false;
-    } else if (state.lastPulseTime == 0 || (now - state.lastPulseTime) >= interval) {
-        state.pulseDown = true;
-        state.lastPulseTime = now;
-    }
-
-    if (state.pulseDown) {
-        const uint32_t newlyPressed = injectedMask & ~physicalHold;
-        status.pro.hold |= injectedMask;
-        status.pro.trigger |= newlyPressed;
-        state.lastInjectedMask = injectedMask;
-    } else if (wasPulseDown) {
-        status.pro.release |= state.lastInjectedMask & ~physicalHold;
-        state.lastInjectedMask = 0;
-    }
-
     return result;
 }
 
 WUPS_MUST_REPLACE(KPADRead, WUPS_LOADER_LIBRARY_PADSCORE, KPADRead);
+WUPS_MUST_REPLACE(KPADReadEx, WUPS_LOADER_LIBRARY_PADSCORE, KPADReadEx);
 
 INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(kEnabledKey, gEnabled, false);
