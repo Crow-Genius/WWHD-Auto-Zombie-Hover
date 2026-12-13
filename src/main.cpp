@@ -5,12 +5,13 @@
 #include <wups/config/WUPSConfigItemIntegerRange.h>
 #include <wups/storage.h>
 #include <vpad/input.h>
+#include <padscore/kpad.h>
 #include <coreinit/time.h>
 #include <cstdint>
 
 WUPS_PLUGIN_NAME("WWHD Auto Zombie Hover");
-WUPS_PLUGIN_DESCRIPTION("Repeats A+B while L is held.");
-WUPS_PLUGIN_VERSION("0.3.0");
+WUPS_PLUGIN_DESCRIPTION("Repeats A+B while L is held; GamePad and Pro Controller.");
+WUPS_PLUGIN_VERSION("0.4.0");
 WUPS_PLUGIN_AUTHOR("Crow-Genius");
 WUPS_USE_STORAGE("wwhd_auto_zombie_hover");
 
@@ -27,6 +28,21 @@ bool gLWasHeld = false;
 bool gPulseDown = false;
 uint32_t gLastInjectedMask = 0;
 OSTime gLastPulseTime = 0;
+
+struct ProAutomationState {
+    bool lWasHeld = false;
+    bool pulseDown = false;
+    uint32_t lastInjectedMask = 0;
+    OSTime lastPulseTime = 0;
+};
+ProAutomationState gProState[4];
+
+void resetProAutomation(ProAutomationState &state) {
+    state.lWasHeld = false;
+    state.pulseDown = false;
+    state.lastInjectedMask = 0;
+    state.lastPulseTime = 0;
+}
 
 void resetAutomation() {
     gLWasHeld = false;
@@ -131,6 +147,72 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
 }
 
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
+
+DECL_FUNCTION(uint32_t, KPADRead, KPADChan chan, KPADStatus *data,
+              uint32_t count) {
+    const uint32_t result = real_KPADRead(chan, data, count);
+
+    // The Pro Controller is exposed through KPAD's extension data, not VPAD.
+    // WWHD's primary controller is channel 0.
+    if (chan != 0 || result == 0 || data == nullptr || count == 0) {
+        return result;
+    }
+
+    KPADStatus &status = data[0];
+    if (status.extensionType != WPAD_EXT_PRO_CONTROLLER) {
+        resetProAutomation(gProState[0]);
+        return result;
+    }
+
+    ProAutomationState &state = gProState[0];
+    if (!gEnabled) {
+        resetProAutomation(state);
+        return result;
+    }
+
+    const uint32_t physicalHold = status.pro.hold;
+    const bool lHeld = (physicalHold & WPAD_PRO_BUTTON_L) != 0;
+    if (!lHeld) {
+        if (state.pulseDown) {
+            status.pro.release |= state.lastInjectedMask & ~physicalHold;
+        }
+        resetProAutomation(state);
+        return result;
+    }
+
+    if (!state.lWasHeld) {
+        state.lWasHeld = true;
+        state.lastPulseTime = 0;
+        state.pulseDown = false;
+        state.lastInjectedMask = 0;
+    }
+
+    constexpr uint32_t injectedMask = WPAD_PRO_BUTTON_A | WPAD_PRO_BUTTON_B;
+    const OSTime now = OSGetTime();
+    const OSTime interval = OSMillisecondsToTicks(static_cast<uint32_t>(gDelayMs));
+    const bool wasPulseDown = state.pulseDown;
+
+    if (state.pulseDown) {
+        state.pulseDown = false;
+    } else if (state.lastPulseTime == 0 || (now - state.lastPulseTime) >= interval) {
+        state.pulseDown = true;
+        state.lastPulseTime = now;
+    }
+
+    if (state.pulseDown) {
+        const uint32_t newlyPressed = injectedMask & ~physicalHold;
+        status.pro.hold |= injectedMask;
+        status.pro.trigger |= newlyPressed;
+        state.lastInjectedMask = injectedMask;
+    } else if (wasPulseDown) {
+        status.pro.release |= state.lastInjectedMask & ~physicalHold;
+        state.lastInjectedMask = 0;
+    }
+
+    return result;
+}
+
+WUPS_MUST_REPLACE(KPADRead, WUPS_LOADER_LIBRARY_PADSCORE, KPADRead);
 
 INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(kEnabledKey, gEnabled, false);
