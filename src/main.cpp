@@ -91,7 +91,7 @@ struct ProAutomationState {
     uint32_t lastInjectedMask = 0;
     OSTime lastPulseTime = 0;
 };
-ProAutomationState gProState[4];
+ProAutomationState gProState[7];
 
 void resetProAutomation(ProAutomationState &state) {
     state.lWasHeld = false;
@@ -209,7 +209,7 @@ DECL_FUNCTION(int32_t, VPADRead, int32_t chan, VPADStatus *buffer,
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
 
 void processProControllerInput(KPADChan chan, KPADStatus *data, uint32_t count) {
-    if (data == nullptr || count == 0 || static_cast<uint32_t>(chan) >= 4) {
+    if (data == nullptr || count == 0 || static_cast<uint32_t>(chan) >= 7) {
         return;
     }
 
@@ -278,11 +278,11 @@ DECL_FUNCTION(uint32_t, KPADRead, KPADChan chan, KPADStatus *data,
     return result;
 }
 
-DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data,
+DECL_FUNCTION(uint32_t, KPADReadEx, KPADChan chan, KPADStatus *data,
               uint32_t count, KPADError *error) {
-    const int32_t result = real_KPADReadEx(chan, data, count, error);
+    const uint32_t result = real_KPADReadEx(chan, data, count, error);
     if (result > 0) {
-        processProControllerInput(chan, data, static_cast<uint32_t>(result));
+        processProControllerInput(chan, data, result);
     }
     return result;
 }
